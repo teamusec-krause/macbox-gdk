@@ -375,6 +375,13 @@ pub extern "system" fn copy(this: usize, list: usize, dest: u64, source: u64, mo
 /// passes plain build descriptions.
 const BATCHED_DESC_STRIDE: usize = 80;
 
+/// # Safety
+/// The entry at `base + index * stride` must contain a readable build description.
+unsafe fn build_desc_at(base: *const u8, index: usize, stride: usize) -> D3d12BuildDesc {
+    // SAFETY: the caller checked the array's readable extent.
+    unsafe { base.add(index * stride).cast::<D3d12BuildDesc>().read_unaligned() }
+}
+
 /// Shadows `count` build descriptions laid out `stride` bytes apart, each
 /// starting with a `D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC`.
 fn shadow_build_batch(count: u32, descs: *const u8, stride: usize) {
@@ -387,7 +394,8 @@ fn shadow_build_batch(count: u32, descs: *const u8, stride: usize) {
         return;
     }
     for i in 0..count as usize {
-        let d = &unsafe { descs.add(i * stride).cast::<D3d12BuildDesc>().read_unaligned() };
+        // SAFETY: the full array was checked readable above.
+        let d = &unsafe { build_desc_at(descs, i, stride) };
         if d.dest_va == 0 || d.inputs.num_descs == 0 {
             continue;
         }
@@ -880,6 +888,33 @@ fn shadow_build_tlas(m: &super::Metal, d: &D3d12BuildDesc) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn build_descriptions_use_their_array_stride_even_when_unaligned() {
+        assert_eq!(std::mem::size_of::<D3d12BuildDesc>(), 48);
+        assert_eq!(BATCHED_DESC_STRIDE, 80);
+        for stride in [std::mem::size_of::<D3d12BuildDesc>(), BATCHED_DESC_STRIDE] {
+            let mut bytes = vec![0xa5u8; 1 + stride * 3];
+            // Deliberately offset the array so its descriptions are unaligned.
+            let base = unsafe { bytes.as_mut_ptr().add(1) };
+            for i in 0..3 {
+                let d = D3d12BuildDesc {
+                    dest_va: 0x1000 + i as u64,
+                    inputs: D3d12Inputs { ty: 1, flags: i as u32, num_descs: 3 + i as u32, descs_layout: 0, data: 0x2000 + i as u64 },
+                    src_va: 0x3000 + i as u64,
+                    scratch_va: 0x4000 + i as u64,
+                };
+                // SAFETY: every description fits in the allocated array.
+                unsafe { base.add(i * stride).cast::<D3d12BuildDesc>().write_unaligned(d) };
+            }
+            for i in 0..3 {
+                // SAFETY: every description above was initialized.
+                let d = unsafe { build_desc_at(base, i, stride) };
+                assert_eq!((d.dest_va, d.inputs.num_descs, d.inputs.data, d.src_va, d.scratch_va),
+                           (0x1000 + i as u64, 3 + i as u32, 0x2000 + i as u64, 0x3000 + i as u64, 0x4000 + i as u64));
+            }
+        }
+    }
 
     #[test]
     fn decodes_format16_quantized_vertices() {
